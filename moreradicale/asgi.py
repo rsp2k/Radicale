@@ -30,7 +30,7 @@ import base64
 import json
 import logging
 import os
-from typing import Any, Awaitable, Callable, Dict, Optional
+from typing import Any, Awaitable, Callable, Dict, Optional, Tuple
 
 from moreradicale import Application, config
 from moreradicale.log import logger
@@ -56,16 +56,26 @@ _wsgi_asgi = WSGIBridge(_wsgi_application)
 _websync_handler = WebSyncHandler(_configuration)
 
 
-def _extract_user_from_basic_auth(headers: Dict[bytes, bytes]) -> str:
-    """Decode HTTP Basic Auth username from the WS handshake headers."""
+def _extract_basic_credentials(
+        headers: Dict[bytes, bytes]) -> Optional[Tuple[str, str]]:
+    """Decode (username, password) from a Basic handshake header.
+
+    Returns both halves on purpose. An earlier version returned only the
+    username, and the caller then treated it as authenticated - see
+    _authenticate_first_message. Nothing in the ASGI server validates
+    these credentials, so the password must reach the auth backend.
+    """
     auth = headers.get(b"authorization", b"").decode("latin-1")
     if not auth.lower().startswith("basic "):
-        return ""
+        return None
     try:
         decoded = base64.b64decode(auth[6:]).decode("utf-8", errors="replace")
-        return decoded.split(":", 1)[0]
     except Exception:
-        return ""
+        return None
+    if ":" not in decoded:
+        return None
+    user, password = decoded.split(":", 1)
+    return (user, password) if user else None
 
 
 def _extract_user_from_proxy(headers: Dict[bytes, bytes]) -> str:
@@ -87,15 +97,23 @@ async def _authenticate_first_message(
     so we accept the upgrade then require the client to send an auth
     message immediately. Returns the authenticated username or None.
     """
-    # Already auth'd at HTTP level? (proxy auth, or non-browser clients
-    # that DID set Authorization on the upgrade.)
-    user = _extract_user_from_proxy(headers) or _extract_user_from_basic_auth(headers)
-    if user:
-        # Trust proxy auth, or trust HTTP-supplied Basic Auth for the
-        # current request (uvicorn validated nothing - we have to check
-        # it ourselves if it's Basic, but proxy headers are pre-validated
-        # by Caddy/Authentik upstream).
-        return user
+    # Proxy-injected identity only. X-Remote-User is trusted because the
+    # reverse proxy authenticated the request and is responsible for
+    # stripping any client-supplied copy of the header - the same trust
+    # model the http_x_remote_user WSGI backend uses.
+    proxy_user = _extract_user_from_proxy(headers)
+    if proxy_user:
+        return proxy_user
+
+    # Basic credentials on the handshake are NOT pre-validated: uvicorn
+    # authenticates nothing, and this path is reachable by anyone who can
+    # open the socket. A previous version returned the username here
+    # without checking the password, which let any client subscribe to any
+    # user's change feed - including usernames that did not exist. Validate
+    # against the real auth backend, exactly like the in-band path below.
+    basic = _extract_basic_credentials(headers)
+    if basic:
+        return await _validate_credentials(*basic)
 
     try:
         message = await asyncio.wait_for(receive(), timeout=5.0)
@@ -114,25 +132,40 @@ async def _authenticate_first_message(
     auth_password = str(payload.get("password", ""))
     if not auth_user or not auth_password:
         return None
+    return await _validate_credentials(auth_user, auth_password)
 
+
+async def _validate_credentials(user: str, password: str) -> Optional[str]:
+    """Check a username/password against the configured auth backend.
+
+    The single place where WebSocket credentials are verified - both the
+    handshake-header path and the in-band {"action":"auth"} message go
+    through here, so neither can drift into trusting unvalidated input.
+    Returns the backend's canonical username, or None.
+    """
+    if not user or not password:
+        return None
     # Run the WSGI app's auth backend in a thread (it's blocking).
     from moreradicale.auth import AuthContext
     auth_backend = _wsgi_application._auth
     auth_ctx = AuthContext()
-    logger.info("WebSocket auth attempt: user=%s backend=%s", auth_user, type(auth_backend).__module__)
+    logger.info("WebSocket auth attempt: user=%s backend=%s",
+                user, type(auth_backend).__module__)
     try:
         validated = await asyncio.to_thread(
-            auth_backend.login, auth_user, auth_password, auth_ctx
+            auth_backend.login, user, password, auth_ctx
         )
     except Exception as e:
         logger.warning("WebSocket auth threw: %s", e, exc_info=True)
         return None
-    logger.info("WebSocket auth result: %r", validated)
     if isinstance(validated, tuple):
         validated_user = validated[0]
     else:
         validated_user = validated
-    return validated_user or None
+    if not validated_user:
+        logger.warning("WebSocket auth failed for user=%s", user)
+        return None
+    return validated_user
 
 
 async def _handle_websocket(

@@ -11,6 +11,32 @@ rather than implying a semantic contract with upstream.
 PEP 440 sorts CalVer above the old scheme (`2026.9.3` > `3.5.15`), so
 `pip install --upgrade` moves forward correctly across the change.
 
+## 2026.09.10
+
+**Security release. Upgrade if `[websync] enabled = True`.**
+
+* Security: the `/.websync` WebSocket handshake accepted a Basic
+  `Authorization` username **without validating the password**
+  - `_authenticate_first_message` decoded the username out of the header and
+    returned it as authenticated. Any client able to open the socket could
+    subscribe to any user's change feed, receiving their collection paths and
+    change events. Confirmed by exploit: a wrong password authenticated as an
+    existing user, and a username that **did not exist at all** was also
+    accepted, with `[websync] require_auth = True` set.
+  - `require_auth` did not help - it only checks that a username is non-empty,
+    and the forged name is non-empty.
+  - Introduced in `2026.09.03` with the ASGI entry point. Gated entirely on
+    `[websync] enabled`, which defaults to `False`.
+  - Both credential paths (handshake header and the in-band
+    `{"action":"auth"}` message) now funnel through one `_validate_credentials`
+    helper that calls the configured auth backend, so neither can drift into
+    trusting unvalidated input again. `X-Remote-User` remains trusted, matching
+    the `http_x_remote_user` model where the proxy strips client-supplied
+    copies.
+  - New `tests/test_websync_auth.py` (11 tests), including one asserting the
+    decoder can never again return a bare username string - the shape that
+    made the bypass possible.
+
 ## 2026.09.03.2
 
 * Harden: `SERVER_MANAGED_PROPS` now reserves both the prefixed
